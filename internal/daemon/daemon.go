@@ -213,13 +213,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 	t := time.NewTicker(d.o.MaintainInterval)
 	defer t.Stop()
 	var runErr error
+	engineDone := false
 loop:
 	for {
 		select {
 		case <-ctx.Done():
 			break loop
-		case err := <-engineErr:
-			runErr = err
+		case runErr = <-engineErr:
+			engineDone = true
 			break loop
 		case <-t.C:
 			d.mu.Lock()
@@ -232,7 +233,9 @@ loop:
 		}
 	}
 	d.ready.Store(false)
-	if runErr == nil {
+	// The engine sends exactly one result. It may already have been
+	// received above, possibly a nil one when the device closed under it.
+	if !engineDone {
 		runErr = <-engineErr
 	}
 	d.mu.Lock()
