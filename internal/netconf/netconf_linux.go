@@ -25,11 +25,53 @@ const (
 // next: routes, addresses and rules no longer wanted are removed, new ones
 // added. Sysctls and the position of the local table rule are never
 // reverted.
+//
+// Update is not atomic: if it fails, the kernel may hold any part of
+// either configuration. Reconcile recovers from that.
 func Update(prev, next Options, log *slog.Logger) error {
 	link, err := netlink.LinkByName(next.Name)
 	if err != nil {
 		return fmt.Errorf("find interface %s: %w", next.Name, err)
 	}
+	if err := removeStale(link, prev, next, log); err != nil {
+		return err
+	}
+	added := next
+	added.Addresses = missingPrefixes(prev.Addresses, next.Addresses)
+	added.Routes4 = missingRoutes(prev.Routes4, next.Routes4)
+	added.Routes6 = missingRoutes(prev.Routes6, next.Routes6)
+	added.Forward4 = next.Forward4 && !prev.Forward4
+	added.Forward6 = next.Forward6 && !prev.Forward6
+	return Apply(added, log)
+}
+
+// Reconcile brings the interface to want from a state that the option
+// sets in possible may each have left partly installed, as a failed Update
+// does: what any of them installs and want does not is removed, then want
+// is applied in full. Removal tolerates objects already gone and Apply is
+// idempotent, so the result does not depend on which parts were in place.
+// Removal continues past errors so that as much as possible is cleaned up.
+func Reconcile(possible []Options, want Options, log *slog.Logger) error {
+	link, err := netlink.LinkByName(want.Name)
+	if err != nil {
+		return fmt.Errorf("find interface %s: %w", want.Name, err)
+	}
+	var errs []error
+	for _, p := range possible {
+		if err := removeStale(link, p, want, log); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := Apply(want, log); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// removeStale removes the routes, addresses and rules prev installs that
+// next does not.
+func removeStale(link netlink.Link, prev, next Options, log *slog.Logger) error {
+	name := link.Attrs().Name
 	for _, r := range append(staleRoutes(prev.Routes4, next.Routes4), staleRoutes(prev.Routes6, next.Routes6)...) {
 		if err := delRoute(link, r, 0, log); err != nil {
 			return err
@@ -37,9 +79,9 @@ func Update(prev, next Options, log *slog.Logger) error {
 	}
 	for _, p := range missingPrefixes(next.Addresses, prev.Addresses) {
 		if err := netlink.AddrDel(link, &netlink.Addr{IPNet: prefixToIPNet(p)}); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
-			return fmt.Errorf("remove address %s from %s: %w", p, next.Name, err)
+			return fmt.Errorf("remove address %s from %s: %w", p, name, err)
 		}
-		log.Info("address removed", "address", p.String(), "interface", next.Name)
+		log.Info("address removed", "address", p.String(), "interface", name)
 	}
 	if err := removeStaleRules(prev.Shared, next.Shared, log); err != nil {
 		return err
@@ -49,13 +91,7 @@ func Update(prev, next Options, log *slog.Logger) error {
 			return err
 		}
 	}
-	added := next
-	added.Addresses = missingPrefixes(prev.Addresses, next.Addresses)
-	added.Routes4 = missingRoutes(prev.Routes4, next.Routes4)
-	added.Routes6 = missingRoutes(prev.Routes6, next.Routes6)
-	added.Forward4 = next.Forward4 && !prev.Forward4
-	added.Forward6 = next.Forward6 && !prev.Forward6
-	return Apply(added, log)
+	return nil
 }
 
 // missingPrefixes returns the prefixes in want that are not in have.

@@ -124,6 +124,14 @@ rejected with an explicit error rather than restarting. Everything else,
 including routes and the dynamic pool, changes in place; the pool keeps its
 assignments when its prefix is unchanged.
 
+Changing routes and addresses takes several netlink calls and is not
+atomic. If one fails, the interface is put back as the running
+configuration has it and the replacement is rejected. If that fails too,
+`/readyz` fails and `/config/status` reports `"degraded": true` until the
+interface matches again: clatto retries at every pool maintenance interval
+(45 seconds) and on the next reload, which removes anything either
+configuration installed that the wanted one does not.
+
 Reloads happen on `SIGHUP`, when the configuration file changes (it is
 polled every two seconds, which suits ConfigMap volumes; `-no-watch`
 disables this) and through the API:

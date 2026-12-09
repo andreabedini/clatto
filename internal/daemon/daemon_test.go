@@ -63,14 +63,24 @@ func udp6(src, dst string) []byte {
 }
 
 func startDaemon(t *testing.T) (*Daemon, *tundev.FakeDevice, context.CancelFunc) {
+	return startDaemonWith(t, baseYAML, nil)
+}
+
+// startDaemonWith runs a daemon for configuration y; mod, if not nil,
+// adjusts its options.
+func startDaemonWith(t *testing.T, y string, mod func(*Options)) (*Daemon, *tundev.FakeDevice, context.CancelFunc) {
 	t.Helper()
 	dev := tundev.NewFakeDevice(4, 1500)
-	d := New(resolve(t, baseYAML), Options{
+	o := Options{
 		Log:              slog.Default(),
 		Registry:         prometheus.NewRegistry(),
 		NewDevice:        func(string, int) (tundev.Device, error) { return dev, nil },
 		MaintainInterval: 50 * time.Millisecond,
-	})
+	}
+	if mod != nil {
+		mod(&o)
+	}
+	d := New(resolve(t, y), o)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- d.Run(ctx) }()
