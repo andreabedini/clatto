@@ -1,0 +1,35 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go vet -tags e2e ./...
+      - run: go test -race ./...
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # As test/e2e.sh does, but building as the runner user: sudo resets
+      # PATH, so it would not find the Go that setup-go installed. Ubuntu
+      # restricts unprivileged user namespaces, hence root for unshare.
+      - run: go test -c -tags e2e -o e2e.test ./test/
+      - run: sudo unshare -n ./e2e.test -test.v
