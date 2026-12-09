@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +45,26 @@ type Options struct {
 	// SourceAddr resolves clat.ipv6_address "auto" on reload; defaults to
 	// netconf.SourceAddress.
 	SourceAddr func(dst netip.Addr) (netip.Addr, error)
+	// Kernel configures the interface; defaults to the netconf package.
+	Kernel Kernel
+}
+
+// Kernel is the interface configuration the daemon drives: see
+// netconf.Apply, netconf.Update and netconf.Reconcile.
+type Kernel interface {
+	Apply(want netconf.Options, log *slog.Logger) error
+	Update(prev, next netconf.Options, log *slog.Logger) error
+	Reconcile(possible []netconf.Options, want netconf.Options, log *slog.Logger) error
+}
+
+type netconfKernel struct{}
+
+func (netconfKernel) Apply(o netconf.Options, log *slog.Logger) error { return netconf.Apply(o, log) }
+func (netconfKernel) Update(prev, next netconf.Options, log *slog.Logger) error {
+	return netconf.Update(prev, next, log)
+}
+func (netconfKernel) Reconcile(possible []netconf.Options, want netconf.Options, log *slog.Logger) error {
+	return netconf.Reconcile(possible, want, log)
 }
 
 // Status describes the configuration state.
@@ -54,6 +76,10 @@ type Status struct {
 	LastErrorAt time.Time `json:"last_error_at,omitempty"`
 	Interface   string    `json:"interface"`
 	Ready       bool      `json:"ready"`
+	// Degraded is set while the interface is not known to match the
+	// running configuration, after an update and its rollback both
+	// failed. Reconciliation is retried periodically.
+	Degraded bool `json:"degraded,omitempty"`
 }
 
 // Daemon is the running translator.
@@ -70,9 +96,13 @@ type Daemon struct {
 	dev     tundev.Device
 	eng     *tundev.Engine
 	applied netconf.Options
-	started bool
-	status  Status
-	ready   atomic.Bool
+	// unsettled lists configurations a failed update may have left partly
+	// installed besides applied; empty when the interface matches applied.
+	unsettled []netconf.Options
+	started   bool
+	status    Status
+	running   atomic.Bool
+	degraded  atomic.Bool
 }
 
 // New creates a daemon for an initial resolved configuration. The dynamic
@@ -95,6 +125,9 @@ func New(initial *config.Resolved, o Options) *Daemon {
 	}
 	if o.SourceAddr == nil {
 		o.SourceAddr = netconf.SourceAddress
+	}
+	if o.Kernel == nil {
+		o.Kernel = netconfKernel{}
 	}
 	d := &Daemon{o: o, log: o.Log, cur: initial}
 	d.metrics = observe.NewMetrics(o.Registry)
@@ -149,15 +182,17 @@ func (d *Daemon) Pool() *addrmap.Pool {
 	return d.cur.Pool
 }
 
-// Ready reports whether packets are being translated.
-func (d *Daemon) Ready() bool { return d.ready.Load() }
+// Ready reports whether packets are being translated with the interface
+// configured as the running configuration requires.
+func (d *Daemon) Ready() bool { return d.running.Load() && !d.degraded.Load() }
 
 // Status returns the configuration state.
 func (d *Daemon) Status() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	s := d.status
-	s.Ready = d.ready.Load()
+	s.Ready = d.Ready()
+	s.Degraded = d.degraded.Load()
 	return s
 }
 
@@ -190,7 +225,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.log.Info("tun device created", "name", name, "mtu", r.Config.Interface.MTU, "batch", dev.BatchSize())
 	want := d.netconfOptions(r, name)
 	if r.Configure() {
-		if err := netconf.Apply(want, d.log); err != nil {
+		if err := d.o.Kernel.Apply(want, d.log); err != nil {
 			dev.Close()
 			d.mu.Unlock()
 			return fmt.Errorf("configure interface: %w", err)
@@ -207,7 +242,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	engineErr := make(chan error, 1)
 	go func() { engineErr <- d.eng.Run(ctx) }()
-	d.ready.Store(true)
+	d.running.Store(true)
 	d.log.Info("translating")
 
 	t := time.NewTicker(d.o.MaintainInterval)
@@ -225,6 +260,9 @@ loop:
 		case <-t.C:
 			d.mu.Lock()
 			r := d.cur
+			if len(d.unsettled) > 0 {
+				d.reconcileLocked()
+			}
 			d.mu.Unlock()
 			if r.Pool != nil {
 				r.Pool.Maintain()
@@ -232,7 +270,7 @@ loop:
 			}
 		}
 	}
-	d.ready.Store(false)
+	d.running.Store(false)
 	// The engine sends exactly one result. It may already have been
 	// received above, possibly a nil one when the device closed under it.
 	if !engineDone {
@@ -280,9 +318,11 @@ func (d *Daemon) Reload(source string) error {
 	return d.Apply(cfg, source)
 }
 
-// Apply validates cfg and switches to it atomically. On error the running
-// configuration is unchanged, except that a failure while updating routes
-// may leave the kernel partially updated; the error says so.
+// Apply validates cfg and switches to it. On error the running
+// configuration is unchanged. A failure while updating the interface is
+// rolled back; if the rollback fails too, the daemon reports itself
+// degraded (not ready) until a later Apply or the periodic retry brings
+// the interface in line.
 func (d *Daemon) Apply(cfg config.Config, source string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -302,11 +342,9 @@ func (d *Daemon) Apply(cfg config.Config, source string) error {
 	}
 
 	if d.started && r.Configure() {
-		want := d.netconfOptions(r, d.applied.Name)
-		if err := netconf.Update(d.applied, want, d.log); err != nil {
-			return d.failLocked(source, fmt.Errorf("update interface (kernel state may be partially updated): %w", err))
+		if err := d.updateKernelLocked(d.netconfOptions(r, d.applied.Name)); err != nil {
+			return d.failLocked(source, err)
 		}
-		d.applied = want
 	}
 	if d.eng != nil {
 		d.eng.SetTranslator(xlate.New(r.Xlate, r.Table, d.obs))
@@ -330,6 +368,48 @@ func (d *Daemon) Apply(cfg config.Config, source string) error {
 		d.log.Info("mapping", "entry", e.String())
 	}
 	return nil
+}
+
+// updateKernelLocked moves the interface from d.applied to want. On failure
+// it restores d.applied; if that fails as well, the interface is left
+// unsettled and the daemon degraded.
+func (d *Daemon) updateKernelLocked(want netconf.Options) error {
+	var err error
+	if len(d.unsettled) == 0 {
+		err = d.o.Kernel.Update(d.applied, want, d.log)
+	} else {
+		err = d.o.Kernel.Reconcile(append(slices.Clone(d.unsettled), d.applied), want, d.log)
+	}
+	if err == nil {
+		d.applied = want
+		d.setUnsettled(nil)
+		return nil
+	}
+	possible := d.unsettled
+	if !slices.ContainsFunc(possible, func(o netconf.Options) bool { return reflect.DeepEqual(o, want) }) {
+		possible = append(slices.Clone(possible), want)
+	}
+	if rerr := d.o.Kernel.Reconcile(possible, d.applied, d.log); rerr != nil {
+		d.setUnsettled(possible)
+		return fmt.Errorf("update interface: %w; restoring the previous interface configuration also failed, it will be retried: %v", err, rerr)
+	}
+	d.setUnsettled(nil)
+	return fmt.Errorf("update interface (previous configuration restored): %w", err)
+}
+
+// reconcileLocked retries restoring d.applied after a failed rollback.
+func (d *Daemon) reconcileLocked() {
+	if err := d.o.Kernel.Reconcile(d.unsettled, d.applied, d.log); err != nil {
+		d.log.Warn("interface still does not match the configuration", "error", err)
+		return
+	}
+	d.setUnsettled(nil)
+	d.log.Info("interface configuration restored")
+}
+
+func (d *Daemon) setUnsettled(u []netconf.Options) {
+	d.unsettled = u
+	d.degraded.Store(len(u) > 0)
 }
 
 func (d *Daemon) fail(source string, err error) error {

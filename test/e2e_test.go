@@ -462,3 +462,62 @@ maps:
 		t.Fatal(err)
 	}
 }
+
+// TestReconcileAfterPartialUpdate leaves the interface between two
+// configurations, as a failed update can, and checks that Reconcile
+// restores one of them whatever was left.
+func TestReconcileAfterPartialUpdate(t *testing.T) {
+	if _, err := os.Stat("/dev/net/tun"); err != nil {
+		t.Skip("/dev/net/tun not available")
+	}
+	const name = "clat-rec"
+	dev, err := tundev.Create(name, 1500)
+	if err != nil {
+		t.Fatalf("create tun: %v", err)
+	}
+	defer dev.Close()
+	route := func(p string) netconf.Route { return netconf.Route{Prefix: netip.MustParsePrefix(p)} }
+	a := netconf.Options{
+		Name:      name,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.9.0.1/32")},
+		Routes4:   []netconf.Route{route("10.9.1.0/24"), route("10.9.2.0/24")},
+	}
+	b := netconf.Options{
+		Name:      name,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.9.0.2/32")},
+		Routes4:   []netconf.Route{route("10.9.2.0/24"), route("10.9.3.0/24")},
+	}
+	log := slog.Default()
+	if err := netconf.Apply(a, log); err != nil {
+		t.Fatal(err)
+	}
+	// Half of the update to b: a's own route and address are gone, one of
+	// b's is in place.
+	for _, args := range [][]string{
+		{"route", "del", "10.9.1.0/24", "dev", name},
+		{"addr", "del", "10.9.0.1/32", "dev", name},
+		{"route", "add", "10.9.3.0/24", "dev", name},
+	} {
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ip %v: %v: %s", args, err, out)
+		}
+	}
+	if err := netconf.Reconcile([]netconf.Options{b}, a, log); err != nil {
+		t.Fatal(err)
+	}
+	v4 := routes(t, "-4", name)
+	if !strings.Contains(v4, "10.9.1.0/24") || !strings.Contains(v4, "10.9.2.0/24") || strings.Contains(v4, "10.9.3.0/24") {
+		t.Errorf("routes after reconcile:\n%s", v4)
+	}
+	out, err := exec.Command("ip", "-4", "addr", "show", "dev", name).CombinedOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "10.9.0.1/32") || strings.Contains(string(out), "10.9.0.2/32") {
+		t.Errorf("addresses after reconcile:\n%s", out)
+	}
+	// Reconciling again changes nothing.
+	if err := netconf.Reconcile([]netconf.Options{b}, a, log); err != nil {
+		t.Fatal(err)
+	}
+}
