@@ -63,7 +63,7 @@ pods.
 | `clat.ipv4_address` | `CLATTO_CLAT_IPV4_ADDRESS` | the host's IPv4 address, assigned to the device (default `192.0.0.1`) |
 | `clat.ports` | `CLATTO_CLAT_PORTS` | translate only replies to these local ports: `tcp/N-M`, `udp/N`, `icmp` (default: everything from the prefix) |
 | `clat.table` | `CLATTO_CLAT_TABLE` | policy routing table (default `0xc1a7`) |
-| `udp_checksum` | `CLATTO_UDP_CHECKSUM` | `drop`, `calc` or `forward` (default drop) |
+| `udp_checksum` | `CLATTO_UDP_CHECKSUM` | `drop`, `calc` or `forward` (default drop); `calc` drops datagrams that arrive fragmented |
 | `offlink_mtu` | `CLATTO_OFFLINK_MTU` | fragment IPv6 output above this size (default 1280) |
 | `log.level`, `log.format` | `CLATTO_LOG_LEVEL`, `CLATTO_LOG_FORMAT` | `info`/`debug`/..., `json`/`text` |
 | `log.packets` | `CLATTO_LOG_PACKETS` | log packet events: `drop reject icmp self dynamic` |

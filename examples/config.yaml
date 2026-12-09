@@ -43,6 +43,9 @@ dynamic_pool:
 #   ports: [udp/61000-61099]
 
 # UDP datagrams without a checksum: drop (RFC 7915), calc, or forward.
+# calc cannot cover a datagram that arrives fragmented, so its first
+# fragment is dropped (RFC 7915 section 4.5) and the rest cannot be
+# reassembled.
 udp_checksum: drop
 
 # IPv4 packets without DF larger than this are fragmented on the IPv6 side.

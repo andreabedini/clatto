@@ -953,3 +953,69 @@ func TestICMPErrorMalformedQuote(t *testing.T) {
 		t.Errorf("short IPv6 quote: %d packets, events %v", len(c.pkts), rec.events)
 	}
 }
+
+// A checksum cannot be computed from the first fragment of a datagram;
+// calc mode drops it rather than emit a wrong one. Later fragments carry
+// no UDP header and pass unchanged.
+func TestUDPZeroChecksumFragmentCalc(t *testing.T) {
+	data := bytes.Repeat([]byte{3}, 64)
+	udp := udpPayload(1, 2, data, 0, true)
+	binary.BigEndian.PutUint16(udp[4:], uint16(len(udp)+64)) // the datagram continues
+
+	t.Run("4to6 first", func(t *testing.T) {
+		tr, rec := newTranslator(t, UDPChecksumCalc)
+		c := &collector{}
+		tr.Translate(buildIPv4(remote4, host4, protoUDP, append([]byte{}, udp...), v4opts{ident: 7, flagsOff: ip4FlagMF}), c)
+		if len(c.pkts) != 0 || rec.events[0].Reason != ReasonUDPZeroChecksumFragment {
+			t.Fatalf("%d packets, events %v", len(c.pkts), rec.events)
+		}
+	})
+	t.Run("4to6 later", func(t *testing.T) {
+		tr, _ := newTranslator(t, UDPChecksumCalc)
+		c := &collector{}
+		tr.Translate(buildIPv4(remote4, host4, protoUDP, data, v4opts{ident: 7, flagsOff: 9}), c)
+		out := one(t, c)
+		checkOutput(t, out)
+		if !bytes.Equal(out[ipv6HdrLen+fragHdrLen:], data) {
+			t.Errorf("payload changed")
+		}
+	})
+	t.Run("6to4 first", func(t *testing.T) {
+		tr, rec := newTranslator(t, UDPChecksumCalc)
+		c := &collector{}
+		tr.Translate(buildIPv6(host6, remote6, protoUDP, append([]byte{}, udp...), v6opts{frag: true, fragMF: true, fragID: 7}), c)
+		if len(c.pkts) != 0 || rec.events[0].Reason != ReasonUDPZeroChecksumFragment {
+			t.Fatalf("%d packets, events %v", len(c.pkts), rec.events)
+		}
+	})
+	t.Run("6to4 later", func(t *testing.T) {
+		tr, _ := newTranslator(t, UDPChecksumCalc)
+		c := &collector{}
+		tr.Translate(buildIPv6(host6, remote6, protoUDP, data, v6opts{frag: true, fragOff: 72, fragID: 7}), c)
+		out := one(t, c)
+		checkOutput(t, out)
+		if !bytes.Equal(out[ipv4HdrLen:], data) {
+			t.Errorf("payload changed")
+		}
+	})
+	t.Run("unfragmented still computed", func(t *testing.T) {
+		whole := udpPayload(1, 2, data, 0, true)
+		tr, _ := newTranslator(t, UDPChecksumCalc)
+		c := &collector{}
+		tr.Translate(buildIPv6(host6, remote6, protoUDP, append([]byte{}, whole...), v6opts{}), c)
+		out := one(t, c)
+		checkOutput(t, out)
+		if binary.BigEndian.Uint16(out[ipv4HdrLen+6:]) == 0 {
+			t.Errorf("checksum not computed")
+		}
+		// A last fragment at offset 0 is a whole datagram too.
+		tr, _ = newTranslator(t, UDPChecksumCalc)
+		c = &collector{}
+		tr.Translate(buildIPv6(host6, remote6, protoUDP, append([]byte{}, whole...), v6opts{frag: true, fragID: 8}), c)
+		out = one(t, c)
+		checkOutput(t, out)
+		if binary.BigEndian.Uint16(out[ipv4HdrLen+6:]) == 0 {
+			t.Errorf("checksum not computed for an atomic fragment")
+		}
+	})
+}

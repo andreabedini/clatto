@@ -149,6 +149,14 @@ func (t *Translator) payload4to6(p *pkt, h []byte) Reason {
 			case UDPChecksumForward:
 				return ReasonNone
 			case UDPChecksumCalc:
+				// The checksum covers the whole datagram, which a
+				// first fragment does not hold (RFC 7915, 4.5).
+				// Later fragments carry no UDP header and pass
+				// unchanged; the datagram cannot be reassembled
+				// without this one.
+				if ip4FlagsOff(p.ip)&ip4FlagMF != 0 {
+					return ReasonUDPZeroChecksumFragment
+				}
 				ck := checksum(p.data, pseudo6(h[8:24], h[24:40], len(p.data), protoUDP))
 				if ck == 0 {
 					ck = 0xffff
