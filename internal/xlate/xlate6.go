@@ -174,6 +174,11 @@ func (t *Translator) payload6to4(p *pkt, h []byte) Reason {
 			case UDPChecksumForward:
 				return ReasonNone
 			case UDPChecksumCalc:
+				// As in the other direction, a first fragment does
+				// not hold the whole datagram.
+				if p.frag != nil && fragOffFlags(p.frag)&ip6FragMF != 0 {
+					return ReasonUDPZeroChecksumFragment
+				}
 				ck := checksum(p.data, pseudo4(h[12:16], h[16:20], len(p.data), protoUDP))
 				if ck == 0 {
 					ck = 0xffff

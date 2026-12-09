@@ -54,6 +54,7 @@ const (
 	ReasonPacketTooBig
 	ReasonUDPHeaderLength
 	ReasonUDPZeroChecksum
+	ReasonUDPZeroChecksumFragment
 	ReasonTCPHeaderLength
 	ReasonEmbeddedTooShort
 	ReasonEmbeddedParseFailed
@@ -100,6 +101,7 @@ var reasonNames = [...]string{
 	"packet_too_big",
 	"udp_header_length",
 	"udp_zero_checksum",
+	"udp_zero_checksum_fragment",
 	"tcp_header_length",
 	"embedded_too_short",
 	"embedded_parse_failed",
