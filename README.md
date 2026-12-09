@@ -122,7 +122,9 @@ needs the tun device recreated (`interface.name`, `interface.mtu`,
 `interface.configure`, `interface.sysctl`, `http.listen`, `log.format`) is
 rejected with an explicit error rather than restarting. Everything else,
 including routes and the dynamic pool, changes in place; the pool keeps its
-assignments when its prefix is unchanged.
+assignments when its prefix is unchanged, except those whose IPv4 address
+the new configuration maps statically: they are released, and their hosts
+get another address with their next packet.
 
 Changing routes and addresses takes several netlink calls and is not
 atomic. If one fails, the interface is put back as the running

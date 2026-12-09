@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -281,5 +283,58 @@ func TestRunReturnsWhenDeviceCloses(t *testing.T) {
 	}
 	if d.Ready() {
 		t.Error("still ready after the engine stopped")
+	}
+}
+
+// Reloads that change the static maps inside the pool while dynamic
+// hosts are being assigned; run with -race.
+func TestReloadDuringPoolAllocation(t *testing.T) {
+	d, dev, _ := startDaemon(t)
+	withStatic := strings.Replace(baseYAML, "maps:\n", "maps:\n  - {ipv4: 192.0.2.200, ipv6: 2001:db8::200}\n", 1)
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			dev.Inject(udp6(fmt.Sprintf("2001:db8:7::%x", i%300+1), "64:ff9b::8.8.8.8"))
+			time.Sleep(50 * time.Microsecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			case <-dev.Out:
+			}
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		y := baseYAML
+		if i%2 == 0 {
+			y = withStatic
+		}
+		if err := d.ApplyYAML([]byte(y), "test"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := d.ApplyYAML([]byte(withStatic), "test"); err != nil {
+		t.Fatal(err)
+	}
+	close(done)
+	wg.Wait()
+	for _, a := range d.Pool().Assignments() {
+		if a.IPv4 == netip.MustParseAddr("192.0.2.200") {
+			t.Errorf("192.0.2.200 is mapped statically but assigned to %s", a.IPv6)
+		}
 	}
 }

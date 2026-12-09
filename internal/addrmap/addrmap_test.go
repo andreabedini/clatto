@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,7 +160,9 @@ func newPoolTable(t *testing.T, clock *time.Time, rec xlate.Observer) (*Table, *
 	if err := b.SetPool(pool); err != nil {
 		t.Fatal(err)
 	}
-	return mustBuild(t, b), pool
+	tab := mustBuild(t, b)
+	tab.Commit()
+	return tab, pool
 }
 
 func TestDynamicPool(t *testing.T) {
@@ -302,5 +306,140 @@ func TestPoolSaveLoad(t *testing.T) {
 	}
 	if got, _ := tab4.MapIPv6ToIPv4(addr("2001:db8:2::f"), true); got != addr("192.168.255.5") {
 		t.Errorf("tayga entry: %s", got)
+	}
+}
+
+// poolTableWith builds a table over pool with the translator's own
+// address and the given static hosts, all inside the pool.
+func poolTableWith(t *testing.T, pool *Pool, static ...string) *Table {
+	t.Helper()
+	b := NewBuilder(true)
+	_ = b.AddPrefix(prefix("2001:db8:1:ffff::/96"))
+	_ = b.AddStatic(prefix("192.168.255.1/32"), prefix("2001:db8::1/128"))
+	for i, s := range static {
+		p4 := prefix(s)
+		v6 := netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, byte(i + 1)})
+		if err := b.AddStatic(p4, netip.PrefixFrom(v6, 96+p4.Bits())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.SetPool(pool); err != nil {
+		t.Fatal(err)
+	}
+	return mustBuild(t, b)
+}
+
+// A table built over a running pool changes nothing until it is
+// committed; committing releases assignments that collide with its
+// static maps.
+func TestPoolReservationsFollowCommit(t *testing.T) {
+	clock := time.Unix(1_700_000_000, 0)
+	rec := &dynRecorder{}
+	pool, err := NewPool(prefix("192.168.255.0/29"), PoolOptions{Now: func() time.Time { return clock }, Observer: rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := poolTableWith(t, pool)
+	old.Commit()
+	byV4 := map[netip.Addr]netip.Addr{}
+	for i := 0; i < 6; i++ {
+		h := addr("2001:db8:2::" + string(rune('a'+i)))
+		v4, err := old.MapIPv6ToIPv4(h, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byV4[v4] = h
+	}
+	taken := addr("192.168.255.5")
+	host := byV4[taken]
+
+	// A conflicting candidate fails to build; a valid one is built but
+	// not committed. Neither touches the pool.
+	b := NewBuilder(true)
+	_ = b.AddStatic(prefix("192.168.255.0/29"), prefix("2001:db8:9::/125"))
+	_ = b.SetPool(pool)
+	if _, err := b.Build(); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected a conflict, got %v", err)
+	}
+	next := poolTableWith(t, pool, "192.168.255.5/32")
+	if got, err := old.MapIPv4ToIPv6(taken); err != nil || got != host {
+		t.Fatalf("uncommitted table changed the pool: %s %v", got, err)
+	}
+
+	rec.reasons = nil
+	next.Commit()
+	if len(rec.reasons) != 1 || rec.reasons[0] != xlate.ReasonDynamicReleased {
+		t.Errorf("events %v", rec.reasons)
+	}
+	if s := pool.Stats(); s.Mapped != 5 || pool.usedCount() != 5 {
+		t.Errorf("stats %+v used %d", s, pool.usedCount())
+	}
+	if got, err := next.MapIPv4ToIPv6(taken); err != nil || got == host {
+		t.Errorf("static map: %s %v", got, err)
+	}
+	// The released host comes back and the pool, now full, cannot give
+	// it the static address.
+	if _, err := next.MapIPv6ToIPv4(host, true); !errors.Is(err, xlate.ErrReject) {
+		t.Errorf("released host: %v", err)
+	}
+	for _, a := range pool.Assignments() {
+		if a.IPv4 == taken {
+			t.Errorf("%s still assigned to %s", taken, a.IPv6)
+		}
+	}
+}
+
+// Allocation through the running table while new tables over the same
+// pool are built and committed; run with -race.
+func TestPoolConcurrentAllocationAndCommit(t *testing.T) {
+	pool, err := NewPool(prefix("192.168.255.0/24"), PoolOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := poolTableWith(t, pool)
+	cur.Commit()
+	var running atomic.Pointer[Table]
+	running.Store(cur)
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				h := netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 2, 14: byte(w), 15: byte(i % 200)})
+				tab := running.Load()
+				if v4, err := tab.MapIPv6ToIPv4(h, true); err == nil {
+					tab.MapIPv4ToIPv6(v4)
+				}
+				if i%50 == 0 {
+					pool.Maintain()
+				}
+			}
+		}()
+	}
+	for i := 0; i < 200; i++ {
+		var static []string
+		if i%2 == 0 {
+			static = []string{"192.168.255.10/32", "192.168.255.128/28"}
+		}
+		next := poolTableWith(t, pool, static...)
+		next.Commit()
+		running.Store(next)
+	}
+	close(done)
+	wg.Wait()
+
+	final := running.Load()
+	for _, a := range pool.Assignments() {
+		if final.lookup4(a.IPv4) != final.poolEntry {
+			t.Errorf("%s assigned to %s but mapped statically", a.IPv4, a.IPv6)
+		}
 	}
 }
