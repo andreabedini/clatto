@@ -521,3 +521,96 @@ func TestReconcileAfterPartialUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestReconcileAfterPartialUpdateIPv6 is TestReconcileAfterPartialUpdate
+// for what only IPv6 has: addresses and routes on the tun device, a route
+// replaced in place because only its options changed, and the policy
+// rules and table route of a shared address.
+func TestReconcileAfterPartialUpdateIPv6(t *testing.T) {
+	if _, err := os.Stat("/dev/net/tun"); err != nil {
+		t.Skip("/dev/net/tun not available")
+	}
+	if out, err := exec.Command("ip", "-6", "rule", "add", "prio", "30000", "table", "30000").CombinedOutput(); err != nil {
+		t.Skipf("cannot manage rules here: %v: %s", err, out)
+	}
+	ip(t, "-6", "rule", "del", "prio", "30000", "table", "30000")
+	const name, table = "clat-rec6", 0xc1a8
+	dev, err := tundev.Create(name, 1500)
+	if err != nil {
+		t.Fatalf("create tun: %v", err)
+	}
+	defer dev.Close()
+	route := func(p string, mtu int) netconf.Route {
+		return netconf.Route{Prefix: netip.MustParsePrefix(p), MTU: mtu}
+	}
+	shared := func(f netconf.Filter) *netconf.Shared {
+		return &netconf.Shared{Addr: netip.MustParseAddr("2001:db8:a::7"), From: netip.MustParsePrefix("64:ff9b::/96"), Table: table, Filters: []netconf.Filter{f}}
+	}
+	a := netconf.Options{
+		Name:      name,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("2001:db8:a::1/128")},
+		Routes6:   []netconf.Route{route("2001:db8:a1::/64", 0), route("2001:db8:c::/64", 0)},
+		Shared:    shared(netconf.Filter{Proto: 17, Start: 5000, End: 5000}),
+	}
+	b := netconf.Options{
+		Name:      name,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("2001:db8:b::1/128")},
+		Routes6:   []netconf.Route{route("2001:db8:b1::/64", 0), route("2001:db8:c::/64", 1400)},
+		Shared:    shared(netconf.Filter{Proto: 6, Start: 61000, End: 61099}),
+	}
+	log := slog.Default()
+	if err := netconf.Apply(a, log); err != nil {
+		t.Fatal(err)
+	}
+	udpRule := "ipproto udp dport 5000 lookup 49576"
+	tcpRule := "ipproto tcp dport 61000-61099 lookup 49576"
+	if out := ip(t, "-6", "rule", "show"); !strings.Contains(out, udpRule) {
+		t.Fatalf("udp rule missing after apply:\n%s", out)
+	}
+
+	// Part of the update to b: some of a is gone, some of b is in place,
+	// and the shared route was replaced with b's options.
+	ip(t, "-6", "route", "del", "2001:db8:a1::/64", "dev", name)
+	ip(t, "-6", "addr", "del", "2001:db8:a::1/128", "dev", name)
+	ip(t, "-6", "rule", "del", "prio", "1", "from", "64:ff9b::/96", "to", "2001:db8:a::7", "ipproto", "udp", "dport", "5000", "table", "49576")
+	ip(t, "-6", "rule", "add", "prio", "1", "from", "64:ff9b::/96", "to", "2001:db8:a::7", "ipproto", "tcp", "dport", "61000-61099", "table", "49576")
+	ip(t, "-6", "route", "replace", "2001:db8:c::/64", "dev", name, "mtu", "1400")
+
+	check := func(step string) {
+		t.Helper()
+		v6 := routes(t, "-6", name)
+		if !strings.Contains(v6, "2001:db8:a1::/64") || strings.Contains(v6, "2001:db8:b1::/64") {
+			t.Errorf("%s: routes:\n%s", step, v6)
+		}
+		if !strings.Contains(v6, "2001:db8:c::/64") || strings.Contains(v6, "mtu 1400") {
+			t.Errorf("%s: route replaced in place not restored:\n%s", step, v6)
+		}
+		addrs := ip(t, "-6", "addr", "show", "dev", name)
+		if !strings.Contains(addrs, "2001:db8:a::1/128") || strings.Contains(addrs, "2001:db8:b::1/128") {
+			t.Errorf("%s: addresses:\n%s", step, addrs)
+		}
+		rules := ip(t, "-6", "rule", "show")
+		if !strings.Contains(rules, udpRule) || strings.Contains(rules, tcpRule) {
+			t.Errorf("%s: rules:\n%s", step, rules)
+		}
+		if tbl := ip(t, "-6", "route", "show", "table", "49576"); !strings.Contains(tbl, "2001:db8:a::7") {
+			t.Errorf("%s: table route missing:\n%s", step, tbl)
+		}
+	}
+	if err := netconf.Reconcile([]netconf.Options{b}, a, log); err != nil {
+		t.Fatal(err)
+	}
+	check("reconcile")
+	if err := netconf.Reconcile([]netconf.Options{b}, a, log); err != nil {
+		t.Fatal(err)
+	}
+	check("reconcile again")
+
+	// Leave no rules behind for the tests that count them.
+	if err := netconf.Update(a, netconf.Options{Name: name}, log); err != nil {
+		t.Fatal(err)
+	}
+	if rules := ip(t, "-6", "rule", "show"); strings.Contains(rules, "lookup 49576") {
+		t.Errorf("rules left after removal:\n%s", rules)
+	}
+}
