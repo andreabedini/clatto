@@ -233,10 +233,18 @@ func (b *Builder) Build() (*Table, error) {
 			t.nets6 = append(t.nets6, e)
 		}
 	}
-	if t.pool != nil {
-		t.pool.reserved = func(a netip.Addr) bool { return t.lookup4(a) != t.poolEntry }
-	}
 	return t, nil
+}
+
+// Commit makes the pool avoid the addresses t maps otherwise: it hands
+// none of them out from now on and releases the assignments holding one,
+// whose hosts get another address with their next packet. Build leaves
+// the pool alone because it may be shared with the running table; call
+// Commit when t replaces it.
+func (t *Table) Commit() {
+	if t.pool != nil {
+		t.pool.setReserved(func(a netip.Addr) bool { return t.lookup4(a) != t.poolEntry })
+	}
 }
 
 // Prefix returns the NAT64 prefix, if configured.

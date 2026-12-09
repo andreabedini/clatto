@@ -49,16 +49,16 @@ type Pool struct {
 	maxLease time.Duration
 	obs      xlate.Observer
 	now      func() time.Time
+	mu       sync.RWMutex
 	// reserved reports addresses that must not be handed out because a
-	// static entry or the translator's own address claims them.
+	// static entry or the translator's own address claims them. It is
+	// the committed table's (see Table.Commit).
 	reserved func(netip.Addr) bool
-
-	mu      sync.RWMutex
-	used    []uint64 // bitmap of allocated offsets
-	by4     map[uint32]*dynHost
-	mapped  map[netip.Addr]*dynHost
-	dormant map[netip.Addr]*dynHost
-	dirty   bool
+	used     []uint64 // bitmap of allocated offsets
+	by4      map[uint32]*dynHost
+	mapped   map[netip.Addr]*dynHost
+	dormant  map[netip.Addr]*dynHost
+	dirty    bool
 }
 
 // PoolOptions configures a Pool.
@@ -117,6 +117,26 @@ func NewPool(prefix netip.Prefix, o PoolOptions) (*Pool, error) {
 
 // Prefix returns the pool prefix.
 func (p *Pool) Prefix() netip.Prefix { return p.prefix }
+
+// setReserved replaces the reservation policy and releases the
+// assignments it forbids. Both happen under mu, where assign consults the
+// policy, so no assignment ever contradicts the policy in force.
+func (p *Pool) setReserved(reserved func(netip.Addr) bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reserved = reserved
+	for off, d := range p.by4 {
+		if !reserved(d.v4) {
+			continue
+		}
+		delete(p.by4, off)
+		delete(p.mapped, d.v6)
+		delete(p.dormant, d.v6)
+		p.clearUsed(off)
+		p.dirty = true
+		p.event(xlate.ReasonDynamicReleased, d)
+	}
+}
 
 // Leases returns the minimum and maximum lease times.
 func (p *Pool) Leases() (minLease, maxLease time.Duration) {
@@ -201,12 +221,14 @@ func (p *Pool) lookup4(a netip.Addr) (netip.Addr, bool) {
 	off := (uint32(a4[0])<<24 | uint32(a4[1])<<16 | uint32(a4[2])<<8 | uint32(a4[3])) & p.max
 	p.mu.RLock()
 	d := p.by4[off]
-	p.mu.RUnlock()
 	if d == nil || d.dormant {
+		p.mu.RUnlock()
 		return netip.Addr{}, false
 	}
+	v6 := d.v6
+	p.mu.RUnlock()
 	d.lastUse.Store(p.now().Unix())
-	return d.v6, true
+	return v6, true
 }
 
 // lookup6 finds or, when allocate is set, creates the assignment for an

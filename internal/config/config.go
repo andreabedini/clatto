@@ -224,12 +224,13 @@ type Resolved struct {
 }
 
 // Commit puts into effect the settings r holds for objects it may share
-// with the running configuration: the lease times of a reused dynamic
-// pool. Resolving never changes those objects, so a rejected
-// configuration leaves them as they were; call Commit when r becomes the
-// running configuration.
+// with the running configuration: the reservations and lease times of a
+// reused dynamic pool. Resolving never changes those objects, so a
+// rejected configuration leaves them as they were; call Commit when r
+// becomes the running configuration.
 func (r *Resolved) Commit() {
 	if r.Pool != nil {
+		r.Table.Commit()
 		r.Pool.SetLeases(r.Config.DynamicPool.MinLease, r.Config.DynamicPool.MaxLease)
 	}
 }
