@@ -136,6 +136,7 @@ func New(initial *config.Resolved, o Options) *Daemon {
 	d.obs = xlate.MultiObserver{d.metrics, d.packetLog}
 	observe.RegisterPool(o.Registry, d.Pool)
 	o.Level.Set(initial.LogLevel)
+	initial.Commit()
 	if initial.Pool != nil {
 		initial.Pool.SetObserver(d.obs)
 		d.loadPoolState(initial)
@@ -335,16 +336,18 @@ func (d *Daemon) Apply(cfg config.Config, source string) error {
 		return d.failLocked(source, fmt.Errorf("%w: %v cannot change without a restart", ErrInvalid, changed))
 	}
 
-	if r.Pool != nil && r.Pool != d.cur.Pool {
-		r.Pool.SetObserver(d.obs)
-		d.savePoolState(d.cur, true)
-		d.loadPoolState(r)
-	}
-
 	if d.started && r.Configure() {
 		if err := d.updateKernelLocked(d.netconfOptions(r, d.applied.Name)); err != nil {
 			return d.failLocked(source, err)
 		}
+	}
+
+	// Nothing can fail from here on: r becomes the running configuration.
+	r.Commit()
+	if r.Pool != nil && r.Pool != d.cur.Pool {
+		r.Pool.SetObserver(d.obs)
+		d.savePoolState(d.cur, true)
+		d.loadPoolState(r)
 	}
 	if d.eng != nil {
 		d.eng.SetTranslator(xlate.New(r.Xlate, r.Table, d.obs))

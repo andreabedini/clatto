@@ -223,6 +223,17 @@ type Resolved struct {
 	HTTPListen  string
 }
 
+// Commit puts into effect the settings r holds for objects it may share
+// with the running configuration: the lease times of a reused dynamic
+// pool. Resolving never changes those objects, so a rejected
+// configuration leaves them as they were; call Commit when r becomes the
+// running configuration.
+func (r *Resolved) Commit() {
+	if r.Pool != nil {
+		r.Pool.SetLeases(r.Config.DynamicPool.MinLease, r.Config.DynamicPool.MaxLease)
+	}
+}
+
 // Configure reports whether kernel-side setup is enabled.
 func (r *Resolved) Configure() bool { return boolOr(r.Config.Interface.Configure, true) }
 
@@ -520,7 +531,8 @@ type ResolveOptions struct {
 	// Observer is attached to a newly created dynamic pool.
 	Observer xlate.Observer
 	// ExistingPool is reused, keeping its assignments, when the configured
-	// pool prefix matches its prefix.
+	// pool prefix matches its prefix. It is not modified; see
+	// Resolved.Commit.
 	ExistingPool *addrmap.Pool
 	// SourceAddr resolves clat.ipv6_address "auto": it returns the source
 	// address the kernel uses to reach dst. nil makes "auto" an error.
@@ -815,8 +827,9 @@ func ResolveWith(cfg Config, ro ResolveOptions) (*Resolved, error) {
 			var pool *addrmap.Pool
 			var err error
 			if ro.ExistingPool != nil && ro.ExistingPool.Prefix() == dp.Prefix {
+				// Shared with the running configuration: changes to
+				// it wait for Commit.
 				pool = ro.ExistingPool
-				pool.SetLeases(dp.MinLease, dp.MaxLease)
 			} else {
 				pool, err = addrmap.NewPool(dp.Prefix, addrmap.PoolOptions{MinLease: dp.MinLease, MaxLease: dp.MaxLease, Observer: obs})
 			}

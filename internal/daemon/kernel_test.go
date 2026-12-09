@@ -206,3 +206,54 @@ func TestApplyWhileDegradedReconciles(t *testing.T) {
 		t.Errorf("kernel state %v, want %v", got, exp)
 	}
 }
+
+// A rejected reload, whatever rejects it, leaves the running pool's lease
+// times alone; an accepted one applies them and keeps assignments.
+func TestRejectedReloadKeepsPoolPolicy(t *testing.T) {
+	poolYAML := kernelYAML + "dynamic_pool: {prefix: 192.0.2.128/25}\n"
+	leased := strings.Replace(poolYAML, "{prefix: 192.0.2.128/25}", "{prefix: 192.0.2.128/25, min_lease: 1h, max_lease: 48h}", 1)
+	k := newFakeKernel()
+	d, dev, _ := startDaemonWith(t, poolYAML, withKernel(k))
+	pool := d.Pool()
+	min0, max0 := pool.Leases()
+
+	dev.Inject(udp6("2001:db8::77", "64:ff9b::8.8.8.8"))
+	var assigned string
+	expect(t, dev, func(b []byte) bool {
+		assigned = string(b[12:16])
+		return b[0]>>4 == 4
+	}, "pool assignment")
+
+	check := func(what string) {
+		t.Helper()
+		if mn, mx := pool.Leases(); mn != min0 || mx != max0 {
+			t.Errorf("%s: leases changed to %s/%s", what, mn, mx)
+		}
+	}
+	if err := d.ApplyYAML([]byte(strings.Replace(leased, "192.0.2.1\n", "0.0.0.1\n", 1)), "test"); err == nil {
+		t.Fatal("invalid configuration accepted")
+	}
+	check("invalid configuration")
+	if err := d.ApplyYAML([]byte(strings.Replace(leased, "name: fake0", "name: other0", 1)), "test"); err == nil {
+		t.Fatal("immutable change accepted")
+	}
+	check("immutable change")
+	k.set(func() { k.failUpdateAfter = 0 })
+	if err := d.ApplyYAML([]byte(strings.Replace(leased, "192.0.2.10", "192.0.2.11", 1)), "test"); err == nil {
+		t.Fatal("failed interface update accepted")
+	}
+	check("failed interface update")
+
+	k.set(func() { k.failUpdateAfter = -1 })
+	if err := d.ApplyYAML([]byte(leased), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if d.Pool() != pool {
+		t.Fatal("pool replaced")
+	}
+	if mn, mx := pool.Leases(); mn != time.Hour || mx != 48*time.Hour {
+		t.Errorf("leases %s/%s after a successful reload", mn, mx)
+	}
+	dev.Inject(udp6("2001:db8::77", "64:ff9b::8.8.8.8"))
+	expect(t, dev, func(b []byte) bool { return string(b[12:16]) == assigned }, "assignment kept")
+}
