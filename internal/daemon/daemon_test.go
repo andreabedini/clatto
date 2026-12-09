@@ -238,3 +238,38 @@ func TestWatchFileReloads(t *testing.T) {
 		t.Fatalf("status after bad file %+v", st)
 	}
 }
+
+// TestRunReturnsWhenDeviceCloses covers the engine finishing on its own
+// with a nil result, before the context is cancelled: Run must not wait
+// for a second result.
+func TestRunReturnsWhenDeviceCloses(t *testing.T) {
+	dev := tundev.NewFakeDevice(4, 1500)
+	d := New(resolve(t, baseYAML), Options{
+		Log:       slog.Default(),
+		Registry:  prometheus.NewRegistry(),
+		NewDevice: func(string, int) (tundev.Device, error) { return dev, nil },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for !d.Ready() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !d.Ready() {
+		t.Fatal("daemon not ready")
+	}
+	dev.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after the device closed")
+	}
+	if d.Ready() {
+		t.Error("still ready after the engine stopped")
+	}
+}
