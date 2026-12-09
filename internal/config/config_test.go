@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/andreabedini/clatto/internal/netconf"
 	"github.com/andreabedini/clatto/internal/xlate"
@@ -412,5 +413,49 @@ dynamic_pool: {prefix: 172.18.0.128/25}
 	// The prefix and the translator's own explicit address, nothing else.
 	if got, want := joinPrefixes(r.Routes6), "2001:db8:ffff::3/128 64:ff9b::/96"; got != want {
 		t.Errorf("routes6 %q want %q", got, want)
+	}
+}
+
+// Resolving against a running pool must not change it, valid or not;
+// Commit does.
+func TestResolveLeavesExistingPoolAlone(t *testing.T) {
+	load := func(y string) Config {
+		t.Helper()
+		var cfg Config
+		if err := LoadYAML(&cfg, []byte(y)); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	running, err := Resolve(load(sample), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running.Commit()
+	pool := running.Pool
+	min0, max0 := pool.Leases()
+
+	changed := strings.Replace(sample, "min_lease: 1h", "min_lease: 3h\n  max_lease: 48h", 1)
+	invalid := strings.Replace(changed, "ipv4_address: 192.168.255.1", "ipv4_address: 0.0.0.1", 1)
+	if _, err := ResolveWith(load(invalid), ResolveOptions{ExistingPool: pool}); err == nil {
+		t.Fatal("expected an error")
+	}
+	if mn, mx := pool.Leases(); mn != min0 || mx != max0 {
+		t.Errorf("invalid configuration changed leases to %s/%s", mn, mx)
+	}
+
+	r, err := ResolveWith(load(changed), ResolveOptions{ExistingPool: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Pool != pool {
+		t.Fatal("pool not reused")
+	}
+	if mn, mx := pool.Leases(); mn != min0 || mx != max0 {
+		t.Errorf("resolve changed leases to %s/%s", mn, mx)
+	}
+	r.Commit()
+	if mn, mx := pool.Leases(); mn != 3*time.Hour || mx != 48*time.Hour {
+		t.Errorf("commit: leases %s/%s", mn, mx)
 	}
 }

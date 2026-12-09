@@ -118,6 +118,13 @@ func NewPool(prefix netip.Prefix, o PoolOptions) (*Pool, error) {
 // Prefix returns the pool prefix.
 func (p *Pool) Prefix() netip.Prefix { return p.prefix }
 
+// Leases returns the minimum and maximum lease times.
+func (p *Pool) Leases() (minLease, maxLease time.Duration) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.minLease, p.maxLease
+}
+
 // SetLeases changes the lease times for subsequent maintenance passes.
 func (p *Pool) SetLeases(minLease, maxLease time.Duration) {
 	if minLease <= 0 {
@@ -297,10 +304,10 @@ func (p *Pool) activate(d *dynHost, now int64) {
 // reports whether the persisted state needs writing.
 func (p *Pool) Maintain() {
 	now := p.now().Unix()
-	minLease := int64(p.minLease / time.Second)
-	maxLease := int64(p.maxLease / time.Second)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	minLease := int64(p.minLease / time.Second)
+	maxLease := int64(p.maxLease / time.Second)
 	for v6, d := range p.mapped {
 		if d.lastUse.Load()+minLease < now {
 			delete(p.mapped, v6)
@@ -394,9 +401,9 @@ func (p *Pool) Load(path string) (int, error) {
 
 func (p *Pool) read(r io.Reader) (int, error) {
 	now := p.now().Unix()
-	minLease := int64(p.minLease / time.Second)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	minLease := int64(p.minLease / time.Second)
 	count := 0
 	var future bool
 	var loaded []*dynHost
