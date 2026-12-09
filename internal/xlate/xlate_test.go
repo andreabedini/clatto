@@ -808,3 +808,148 @@ func FuzzTranslate(f *testing.F) {
 		}
 	})
 }
+
+// An ICMP error need only quote the IP header and eight bytes of the
+// transport header (RFC 792), which for TCP stops before the checksum.
+func TestICMPErrorShortQuote4to6(t *testing.T) {
+	data := bytes.Repeat([]byte{7}, 100)
+	tcpFull := tcpPayload(4000, 80, data, pseudo4Of(host4, remote4, 20+len(data), protoTCP))
+	udpFull := udpPayload(4000, 53, data, pseudo4Of(host4, remote4, 8+len(data), protoUDP), false)
+	for _, tc := range []struct {
+		name       string
+		typ, code  uint8
+		word       uint32
+		proto      uint8
+		transport  []byte
+		flagsOff   uint16
+		quote      int // transport bytes quoted
+		otyp, ocod uint8
+	}{
+		{"frag needed tcp", 3, 4, 1400, protoTCP, tcpFull, ip4FlagDF, 8, 2, 0},
+		{"host unreachable tcp", 3, 1, 0, protoTCP, tcpFull, 0, 8, 1, 0},
+		{"port unreachable tcp 18", 3, 3, 0, protoTCP, tcpFull, 0, 18, 1, 4},
+		{"frag needed first fragment", 3, 4, 1400, protoUDP, udpFull, ip4FlagMF, 8, 2, 0},
+		{"time exceeded udp 4", 11, 0, 0, protoUDP, udpFull, 0, 4, 3, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, rec := newTranslator(t, UDPChecksumDrop)
+			full := buildIPv4(host4, remote4, tc.proto, tc.transport, v4opts{ttl: 63, flagsOff: tc.flagsOff})
+			em := full[:ipv4HdrLen+tc.quote]
+			in := buildIPv4(remote4, host4, protoICMP, icmpPayload(tc.typ, tc.code, tc.word, em, 0), v4opts{ttl: 50})
+			c := &collector{}
+			tr.Translate(in, c)
+			if len(c.pkts) != 1 {
+				t.Fatalf("%d packets, events %v", len(c.pkts), rec.events)
+			}
+			out := c.pkts[0]
+			_, proto, payload := checkOutput(t, out)
+			if proto != protoICMPv6 || payload[0] != tc.otyp || payload[1] != tc.ocod {
+				t.Fatalf("proto %d type %d code %d", proto, payload[0], payload[1])
+			}
+			inner := payload[8:]
+			if len(inner) != ipv6HdrLen+tc.quote {
+				t.Fatalf("inner is %d bytes", len(inner))
+			}
+			// The embedded length is the original datagram's.
+			if ip6PayloadLen(inner) != len(tc.transport) {
+				t.Errorf("inner payload length %d, want %d", ip6PayloadLen(inner), len(tc.transport))
+			}
+			if !bytes.Equal(inner[ipv6HdrLen:ipv6HdrLen+4], tc.transport[:4]) {
+				t.Errorf("ports changed")
+			}
+			if tc.proto == protoTCP && tc.quote >= 18 {
+				want := tcpPayload(4000, 80, data, pseudo6Of(host6, remote6, 20+len(data), protoTCP))
+				if !bytes.Equal(inner[ipv6HdrLen+16:ipv6HdrLen+18], want[16:18]) {
+					t.Errorf("inner TCP checksum %x, want %x", inner[ipv6HdrLen+16:ipv6HdrLen+18], want[16:18])
+				}
+			}
+		})
+	}
+}
+
+func TestICMPErrorShortQuote6to4(t *testing.T) {
+	data := bytes.Repeat([]byte{7}, 100)
+	tcpFull := tcpPayload(80, 4000, data, pseudo6Of(remote6, host6, 20+len(data), protoTCP))
+	for _, tc := range []struct {
+		name       string
+		typ, code  uint8
+		word       uint32
+		quote      int
+		frag       bool
+		otyp, ocod uint8
+	}{
+		{"packet too big", 2, 0, 1400, 8, false, 3, 4},
+		{"unreachable", 1, 0, 0, 8, false, 3, 1},
+		{"port unreachable 18", 1, 4, 0, 18, false, 3, 3},
+		{"packet too big first fragment", 2, 0, 1400, 8, true, 3, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, rec := newTranslator(t, UDPChecksumDrop)
+			o := v6opts{hop: 60}
+			hdr := ipv6HdrLen
+			if tc.frag {
+				o.frag, o.fragMF, o.fragID = true, true, 99
+				hdr += fragHdrLen
+			}
+			full := buildIPv6(remote6, host6, protoTCP, tcpFull, o)
+			em := full[:hdr+tc.quote]
+			icmp := icmpPayload(tc.typ, tc.code, tc.word, em, pseudo6Of(host6, remote6, 8+len(em), protoICMPv6))
+			in := buildIPv6(host6, remote6, protoICMPv6, icmp, v6opts{})
+			c := &collector{}
+			tr.Translate(in, c)
+			if len(c.pkts) != 1 {
+				t.Fatalf("%d packets, events %v", len(c.pkts), rec.events)
+			}
+			_, proto, payload := checkOutput(t, c.pkts[0])
+			if proto != protoICMP || payload[0] != tc.otyp || payload[1] != tc.ocod {
+				t.Fatalf("proto %d type %d code %d", proto, payload[0], payload[1])
+			}
+			inner := payload[8:]
+			if len(inner) != ipv4HdrLen+tc.quote || !verify(inner[:ipv4HdrLen], 0) {
+				t.Fatalf("inner is %d bytes or has a bad header checksum", len(inner))
+			}
+			if ip4TotalLen(inner) != ipv4HdrLen+len(tcpFull) {
+				t.Errorf("inner total length %d, want %d", ip4TotalLen(inner), ipv4HdrLen+len(tcpFull))
+			}
+			if tc.quote >= 18 {
+				want := tcpPayload(80, 4000, data, pseudo4Of(remote4, host4, 20+len(data), protoTCP))
+				if !bytes.Equal(inner[ipv4HdrLen+16:ipv4HdrLen+18], want[16:18]) {
+					t.Errorf("inner TCP checksum %x, want %x", inner[ipv4HdrLen+16:ipv4HdrLen+18], want[16:18])
+				}
+			}
+		})
+	}
+}
+
+// Relaxing the checks on quoted packets must not admit malformed errors.
+func TestICMPErrorMalformedQuote(t *testing.T) {
+	tr, rec := newTranslator(t, UDPChecksumDrop)
+	tcp := tcpPayload(4000, 80, nil, pseudo4Of(host4, remote4, 20, protoTCP))
+	em := buildIPv4(host4, remote4, protoTCP, tcp, v4opts{})
+
+	// Quote shorter than an IPv4 header.
+	in := buildIPv4(remote4, host4, protoICMP, icmpPayload(3, 1, 0, em[:12], 0), v4opts{})
+	c := &collector{}
+	tr.Translate(in, c)
+	if len(c.pkts) != 0 || rec.events[len(rec.events)-1].Reason != ReasonEmbeddedParseFailed {
+		t.Errorf("short IP quote: %d packets, events %v", len(c.pkts), rec.events)
+	}
+
+	// Bad outer ICMP checksum.
+	in = buildIPv4(remote4, host4, protoICMP, icmpPayload(3, 1, 0, em[:28], 0), v4opts{})
+	in[ipv4HdrLen+2] ^= 0xff
+	c = &collector{}
+	tr.Translate(in, c)
+	if len(c.pkts) != 0 || rec.events[len(rec.events)-1].Reason != ReasonICMPChecksumInvalid {
+		t.Errorf("bad checksum: %d packets, events %v", len(c.pkts), rec.events)
+	}
+
+	// IPv6: quote shorter than the fixed header.
+	em6 := buildIPv6(remote6, host6, protoTCP, tcpPayload(80, 4000, nil, pseudo6Of(remote6, host6, 20, protoTCP)), v6opts{})
+	icmp := icmpPayload(1, 0, 0, em6[:30], pseudo6Of(host6, remote6, 8+30, protoICMPv6))
+	c = &collector{}
+	tr.Translate(buildIPv6(host6, remote6, protoICMPv6, icmp, v6opts{}), c)
+	if len(c.pkts) != 0 || rec.events[len(rec.events)-1].Reason != ReasonEmbeddedParseFailed {
+		t.Errorf("short IPv6 quote: %d packets, events %v", len(c.pkts), rec.events)
+	}
+}

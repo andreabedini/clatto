@@ -157,6 +157,15 @@ func (t *Translator) payload6to4(p *pkt, h []byte) Reason {
 		binary.BigEndian.PutUint16(p.icmp[2:], ^fold(uint64(^old)+uint64(^fold(ps))+uint64(^delta)))
 		return ReasonNone
 	case protoUDP:
+		if p.quoted {
+			// A zero checksum is left alone: the datagram is
+			// incomplete, so none can be computed.
+			if len(p.data) < 8 || binary.BigEndian.Uint16(p.data[6:]) == 0 {
+				return ReasonNone
+			}
+			ckOff = 6
+			break
+		}
 		if len(p.data) < 8 {
 			return ReasonUDPHeaderLength
 		}
@@ -177,10 +186,17 @@ func (t *Translator) payload6to4(p *pkt, h []byte) Reason {
 		}
 		ckOff = 6
 	case protoTCP:
+		ckOff = 16
+		if p.quoted {
+			// Only the checksum field needs to be present.
+			if len(p.data) < ckOff+2 {
+				return ReasonNone
+			}
+			break
+		}
 		if len(p.data) < 20 {
 			return ReasonTCPHeaderLength
 		}
-		ckOff = 16
 	default:
 		return ReasonNone
 	}
@@ -249,7 +265,7 @@ var ptrTable6to4 = [8]int8{0, 1, -1, -1, 2, 2, 9, 8}
 // xlate6to4ICMPError translates an ICMPv6 error message, including the
 // embedded packet that caused it.
 func (t *Translator) xlate6to4ICMPError(p *pkt, out Emitter) {
-	em := &pkt{raw: p.data[icmpHdrLen:]}
+	em := &pkt{raw: p.data[icmpHdrLen:], quoted: true}
 	typ, code := p.icmp[0], p.icmp[1]
 
 	if typ == 1 || typ == 3 {

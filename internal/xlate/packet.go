@@ -20,6 +20,11 @@ type pkt struct {
 	proto  uint8
 	frag   []byte // IPv6 fragment header, or nil
 	icmp   []byte // ICMP header (8 bytes), or nil
+	// quoted marks the packet embedded in an ICMP error. It is usually
+	// truncated, often to eight bytes of transport header (RFC 792), so
+	// length checks that only hold for whole packets do not apply and
+	// transport fields are rewritten only where present.
+	quoted bool
 }
 
 func (p *pkt) family() uint8 { return p.raw[0] >> 4 }
@@ -90,6 +95,9 @@ func parseIPv4(p *pkt) Reason {
 	case 0, 43, 44, 58, 60: // IPv6 extension headers and ICMPv6
 		return ReasonIPv6OnlyProto
 	default:
+		if p.quoted {
+			break
+		}
 		fo := ip4FlagsOff(raw)
 		if fo&ip4FlagMF != 0 && len(p.data)&7 != 0 {
 			return ReasonFragmentMisaligned
@@ -156,11 +164,11 @@ func parseIPv6(p *pkt) (reason Reason, segPtr int, silent bool) {
 		data = data[fragHdrLen:]
 		p.hdrLen += fragHdrLen
 		of := fragOffFlags(p.frag)
-		if of&ip6FragMF != 0 && len(data)&7 != 0 {
+		if !p.quoted && of&ip6FragMF != 0 && len(data)&7 != 0 {
 			p.data = data
 			return ReasonFragmentMisaligned, 0, false
 		}
-		if int(of&ip6FragMask)+len(data) > 65535 {
+		if !p.quoted && int(of&ip6FragMask)+len(data) > 65535 {
 			p.data = data
 			return ReasonFragmentTooLong, 0, false
 		}
